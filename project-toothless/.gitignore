@@ -1,0 +1,15 @@
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.log
+*.npy
+*.wav
+*.onnx*
+.env*
+models/
+data/
+assets/voices/*
+!assets/voices/.gitkeep
+.vscode/
+.idea/
