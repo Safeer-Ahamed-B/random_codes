@@ -1,6 +1,7 @@
-"""Edge-to-edge gliding dragon. No walking state or leg rig."""
+"""Real-time 3D flight on a transparent, click-through desktop window."""
+from .nest.render import Renderer, attitude
+import numpy as np
 import math
-import random
 import time
 from pathlib import Path
 from PyQt6.QtCore import Qt, QPointF, QRectF, QTimer, pyqtSignal
@@ -8,7 +9,10 @@ from PyQt6.QtGui import QColor, QCursor, QImage, QPainter, QPixmap, QRadialGradi
 from PyQt6.QtWidgets import QApplication, QWidget
 import config as c
 
-SLEEP_SECONDS = 18.0  # set to 0 for interaction-only flights
+SIZE = .85
+SLEEP_SECONDS = 18.0  # time between low passes, zero disables them
+LOOP_SECONDS = 15.2
+DEPTH = .16
 FLIGHT_SECONDS = 6.2
 WAKE = .84
 SETTLE = 2.25
@@ -20,6 +24,12 @@ def ease(t):
     return t*t*t*(10+t*(6*t-15))
 
 
+def forward(u):
+    # Build speed over the first half-second. Match the original path
+    # and its derivatives smoothly before the descent.
+    return ease(u) + 10*u*u*max(0.,1-u/.58)**3
+
+
 class Dragon(QWidget):
     change = pyqtSignal(str)
 
@@ -28,37 +38,27 @@ class Dragon(QWidget):
         super().__init__(None, f.FramelessWindowHint | f.WindowStaysOnTopHint |
                          f.Tool | f.WindowTransparentForInput | f.WindowDoesNotAcceptFocus)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        self.setFixedSize(248,242)
-        def load(name):
-            path=Path(__file__).resolve().parent/"glide"/(name+".png")
-            pic=QPixmap(str(path))
-            if pic.isNull():
-                raise FileNotFoundError(path)
-            return pic
-        rest, sky, fire = map(load, ("rest","sky","fire"))
-        # Source rectangles, display width, anchor height above the lower edge.
-        self.poses = {
-            "sleep": (rest.copy(634,868,620,260),139,0),
-            "low": (rest.copy(14,843,610,289),139,0),
-            "sit": (rest.copy(628,194,624,401),139,0),
-            "brake": (rest.copy(10,9,599,595),142,0),
-            "up": (sky.copy(0,10,625,445),175,0),
-            "raise": (sky.copy(629,160,623,295),175,0),
-            "glide": (sky.copy(0,828,625,196),175,0),
-            "down": (sky.copy(629,878,625,355),175,59),
-            "roar": (fire.copy(13,125,606,410),140,0),
-            "blast": (fire.copy(620,181,634,275),182,0),
-        }
+        self.setFixedSize(432,432)
+        self.renderer=Renderer()
+        self.ready_frame=None
+        self.last_jaw=0.
+        self.draw_clock=-1
+        self.rotation=attitude(.26,0,0)
+        self.course=-1
+        self.roll=0.
+        self.airtime=-WAKE
         self.t=self.start=self.until=0.
         self.last=time.monotonic()
         self.state="IDLE_HOVER"
         self.checking=self.in_air=False
-        self.armed=True
         self.location=1.
         self.direction=-1
         self.departure=None
         self.next_trip=SLEEP_SECONDS or math.inf
-        self.altitude=.56
+        self.previous=QCursor.pos()
+        self.contact=False
+        self.pending=False
+        self.loop=False
         self.burst_at=math.inf
         self.change.connect(self.set_state)
         self.timer=QTimer(self)
@@ -67,23 +67,31 @@ class Dragon(QWidget):
         self.tick()
         self.timer.start(40)
 
-    def take_off(self):
+    def take_off(self,loop):
         if self.departure is not None:
+            if loop and not self.loop:
+                if self.elapsed < 2.15:
+                    self.join=max(0.,self.elapsed)
+                    self.loop=True
+                else:
+                    # Finish the approach before a fresh departure.
+                    self.pending=True
             return
         self.departure=self.t
-        self.direction=1 if self.location<.5 else -1
         self.origin=self.location
-        self.altitude=random.uniform(.42,.65)
-        self.burst_at=self.t+WAKE+random.uniform(1.9,3.7) if random.random()<.45 else math.inf
-        self.armed=False
+        self.course=1 if self.origin<.5 else -1
+        self.direction=self.course
+        self.loop=loop
+        self.join=0.
+        self.burst_at=self.t+WAKE+1.65
+        self.elapsed=self.airtime=-WAKE
+        self.u=0.
 
     def set_state(self,state):
         if state in ("CHECKING","CHECKED"):
             self.checking=state=="CHECKING"
             self.update()
             return
-        if state in ("LISTENING","FLYING"):
-            self.take_off()
         if state=="FIRING":
             self.state="FIRING"
             self.start=self.t
@@ -99,20 +107,81 @@ class Dragon(QWidget):
                     pass
         self.update()
 
+
+
+    def path(self,e):
+        mid=FLIGHT_SECONDS/2
+        t=e-mid
+        extra=max(0.,min(LOOP_SECONDS,t)) if self.loop else 0.
+        u=max(0.,min(1.,(e-extra)/FLIGHT_SECONDS))
+        x=forward(u)
+        h=math.sin(math.pi*u)**2
+        if not self.loop:
+            return x,.036*h,0.,u
+        a=math.tau*t/LOOP_SECONDS
+        q=math.sin(a)
+        # Wider lobes carry the dragon into the upper and lower corners.
+        px=.5+q*(.68-.18*q*q)
+        py=.5+.49*math.sin(2*a)
+        if t<0:
+            h*=.036+.464*ease((e-self.join)/(mid-self.join))
+            blend=ease((e-max(self.join,mid-1.6))/min(1.6,mid-self.join))
+        elif t>LOOP_SECONDS:
+            h*=.5
+            blend=1-ease((t-LOOP_SECONDS)/1.65)
+        else:
+            blend=1.
+        return x+(px-x)*blend,h+(py-h)*blend,DEPTH*math.cos(a)*blend,u
+
+    def flight_pose(self,e,span,room):
+        x,h,z,u=self.path(e)
+        self.location=self.origin+self.course*x
+        self.zoom=1/(1-z)
+        self.u=u
+        self.in_air=0<u<1
+        remaining=FLIGHT_SECONDS+(LOOP_SECONDS if self.loop else 0.)-e
+        self.air=ease((e+.52)/.81)*ease((remaining+1.25)/1.88)
+        before=self.path(e-.016)
+        after=self.path(e+.016)
+        dx=(after[0]-before[0])*span
+        dy=(after[1]-before[1])*room
+        pitch=.56*math.atan2(dy,abs(dx)+.003*span)
+        yaw=.31
+        self.roll=0.
+        if self.loop:
+            a=math.tau*(e-FLIGHT_SECONDS/2)/LOOP_SECONDS
+            w=ease((u-.23)/.25)*ease((.78-u)/.26)
+            # The heading crosses the camera axis continuously at each turn.
+            yaw+=w*(math.atan2(.32*math.sin(a),math.cos(a))-.31)
+            for center,sign in [(math.pi/2,1),(3*math.pi/2,-1)]:
+                self.roll+=sign*math.tau*ease((a-center+.68)/1.36)
+            self.roll+=.24*math.sin(2*a)*w
+        pitch*=ease(u/.17)*ease((1-u)/.16)
+        self.rotation=attitude(yaw,pitch,self.roll)
+        self.direction=self.course*(1 if math.cos(yaw)>=0 else -1)
+        return room*h+93*ease(u/.23)*ease((1-u)/.23)
+
     def tick(self):
         now=time.monotonic()
         self.t+=max(0.,now-self.last)
         self.last=now
-        if self.t>=self.next_trip and self.departure is None:
-            self.take_off()
+        if self.departure is None and (self.pending or self.t>=self.next_trip):
+            self.take_off(self.pending)
+            self.pending=False
         area=QApplication.primaryScreen().availableGeometry()
-        elapsed=0. if self.departure is None else self.t-self.departure-WAKE
-        self.u=max(0.,min(1.,elapsed/FLIGHT_SECONDS))
-        self.in_air=0<self.u<1
+        span=max(1.,area.width()-246)
+        room=max(0.,area.height()-245)
+        self.zoom=1.
+        self.air=0.
+        self.u=0.
+        self.elapsed=-WAKE
+        self.in_air=False
+        lift=0.
         if self.departure is not None:
-            # Acceleration and velocity both vanish at the endpoints.
-            self.location=self.origin+self.direction*ease(self.u)
-            if elapsed>=FLIGHT_SECONDS+SETTLE:
+            e=self.airtime=self.t-self.departure-WAKE
+            lift=self.flight_pose(e,span,room)
+            self.elapsed=e-(max(0.,min(LOOP_SECONDS,e-FLIGHT_SECONDS/2)) if self.loop else 0.)
+            if self.elapsed>=FLIGHT_SECONDS+SETTLE:
                 self.location=round(self.location)
                 self.departure=None
                 self.next_trip=self.t+(SLEEP_SECONDS or math.inf)
@@ -122,27 +191,30 @@ class Dragon(QWidget):
             self.burst_at=math.inf
             if self.state!="FIRING":
                 self.set_state("FIRING")
-        self.elapsed=elapsed
-        room=max(0,area.height()-self.height())
-        envelope=math.sin(math.pi*self.u)**2
-        wave=1+.045*math.sin(4*math.pi*self.u)
-        lift=room*self.altitude*envelope*wave
-        x=area.left()-34+(area.width()-self.width()+68)*self.location
-        y=area.bottom()+1-self.height()-2-lift
+        x=area.left()+123+span*self.location-216
+        y=area.bottom()-15-lift-216
         self.move(round(x),round(y))
         self.fraction=QPointF(x-round(x),y-round(y))
-        pos=QCursor.pos()-self.pos()
-        if not self.rect().adjusted(-4,-4,4,4).contains(pos):
-            self.armed=True
-        if self.armed and self.rect().contains(pos) and self.state!="FIRING":
+        self.jaw=ease((self.t-self.start)/.13)*ease((self.until-self.t)/.16)
+        self.neck=max(self.air,self.jaw*.80)
+        if self.t-self.draw_clock>.09 or self.departure is not None or self.jaw or self.last_jaw:
+            self.draw_clock=self.t
+            self.last_jaw=self.jaw
+            beat=self.t*8.7
+            self.ready_frame=self.renderer.draw(self.t,beat,self.neck,self.jaw,self.rotation,1.)
+        mouse=QCursor.pos()
+        pos=mouse-self.pos()
+        inside=False
+        if (self.departure is None or not self.loop) and self.rect().contains(pos):
             mask=QImage(self.size(),QImage.Format.Format_ARGB32_Premultiplied)
             mask.fill(0)
             self.render_frame(mask,True)
-            if mask.pixelColor(pos).alpha()>64:
-                self.armed=False
-                self.take_off()
-                self.set_state("FIRING")
-        interval=16 if self.departure is not None or self.state=="FIRING" else 40
+            inside=mask.pixelColor(pos).alpha()>64
+        if inside and not self.contact and mouse!=self.previous:
+            self.take_off(True)
+        self.contact=inside
+        self.previous=mouse
+        interval=25 if self.departure is not None or self.state=="FIRING" else 50
         if self.timer.interval()!=interval:
             self.timer.setInterval(interval)
         self.update()
@@ -150,30 +222,6 @@ class Dragon(QWidget):
     def paintEvent(self,event):
         self.render_frame(self)
 
-    def layers(self):
-        """Timed transitions at paw contact. Reverse the poses on takeoff."""
-        if self.departure is None:
-            return [("sleep",1.)]
-        e=self.elapsed
-        if e<=0 or e>=FLIGHT_SECONDS:
-            t=-e/WAKE if e<=0 else (e-FLIGHT_SECONDS)/SETTLE
-            for start,end,a,b in ((0,.24,"brake","sit"),(.24,.62,"sit","low"),(.62,1,"low","sleep")):
-                if t<=end:
-                    k=ease(((t-start)/(end-start)-.5)*4+.5)
-                    return [(a,1-k),(b,k)]
-            return [("sleep",1.)]
-        u=self.u
-        # Lift paws before wingbeats, glide in and flare before touchdown.
-        airborne=ease((u-.058)/.024)*ease((.921-u)/.029)
-        if u>.72:
-            return [("glide",airborne),("brake",1-airborne)]
-        phase=(max(0.,u-.118)*10)%1
-        cycle=("up","raise","glide","down","glide","raise","up")
-        i=int(phase*6)
-        mix=ease((phase*6-i-.56)/.44)
-        glide=ease((u-.665)/.03)
-        return [("brake",1-airborne),(cycle[i],airborne*(1-mix)*(1-glide)),
-                (cycle[i+1],airborne*mix*(1-glide)),("glide",airborne*glide)]
 
     def render_frame(self,target,hit=False):
         p=QPainter(target)
@@ -182,38 +230,23 @@ class Dragon(QWidget):
             p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
             p.setPen(Qt.PenStyle.NoPen)
             p.translate(self.fraction)
-            p.translate(124,239)
-            p.scale(self.direction,1)
-            u=self.u
-            p.translate(0,-69*ease(u/.17)*ease((1-u)/.20))
-            pitch=-9*math.sin(math.tau*u) - 11*math.sin(math.pi*max(0,min(1,(u-.82)/.18)))**2
-            p.rotate(pitch*ease(u/.12)*ease((1-u)/.12))
-            if self.state=="FIRING":
-                key="blast" if self.in_air else "roar"
-                pic,w,_=self.poses[key]
-                h=w*pic.height()/pic.width()
-                p.drawPixmap(QRectF(-w/2,-h,w,h),pic,QRectF(pic.rect()))
-                if not hit:
-                    self.flame(p,0,-h*(.49 if self.in_air else .38))
-            else:
-                p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Plus)
-                for key,weight in self.layers():
-                    if weight<=0:
-                        continue
-                    pic,w,bottom=self.poses[key]
-                    h=w*pic.height()/pic.width()
-                    if key=="sleep":
-                        h+=1.25*math.sin(self.t*1.85)
-                    if key=="brake":
-                        h-=5*math.exp(-((self.elapsed-FLIGHT_SECONDS-.12)/.09)**2)
-                    p.setOpacity(weight)
-                    p.drawPixmap(QRectF(-w/2,bottom-h,w,h),pic,QRectF(pic.rect()))
-                p.setOpacity(1)
-                p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+            p.translate(216,216)
+            p.scale(self.course*self.zoom*SIZE,self.zoom*SIZE)
+            p.drawImage(QRectF(-128,-128,256,256),self.ready_frame)
+            if self.jaw and not hit:
+                tip=self.rotation@np.array([2.17,.084,0.])
+                facing=self.rotation[:,0]
+                factor=128*.231/(1-tip[2]*.048)
+                p.save()
+                p.translate(tip[0]*factor,-tip[1]*factor)
+                p.rotate(-math.degrees(math.atan2(facing[1],facing[0])))
+                p.scale(max(.18,math.hypot(*facing[:2])),1)
+                self.flame(p,0,0)
+                p.restore()
             if self.checking and not hit:
                 for i in range(3):
                     p.setBrush(QColor("#fff5cd" if i==int(self.t*7)%3 else "#e7832f"))
-                    p.drawEllipse(QPointF(-10+i*10,-78),2.4,2.4)
+                    p.drawEllipse(QPointF(-10+i*10,-93),2.4,2.4)
         finally:
             p.end()
 
@@ -231,13 +264,12 @@ class Dragon(QWidget):
         p.save()
         p.translate(x,y)
         p.scale(1,1)
-        p.rotate(-12 if self.in_air else -16)
         self.glow(p,0,0,28,QColor(255,94,5,190))
         for i in range(50,-1,-1):
             u=i/51
             distance=93*u*envelope
             swirl=math.sin(u*14-self.t*21)*u*3 + math.sin(u*31-self.t*34)*u*1.7
-            height=swirl-8*u*u
+            height=swirl
             width=(3+10*math.sin(u*math.pi)**.8)*(1+.16*math.sin(self.t*43-i))*envelope
             if width<.2:
                 continue
