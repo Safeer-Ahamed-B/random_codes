@@ -1,5 +1,11 @@
 """Toothless bilingual listener. Keep speaker verification ahead of both decoders."""
+import os
+import time
+from concurrent.futures import ThreadPoolExecutor
 from collections import deque
+
+END_FRAMES = 19  # 608 ms at 16 kHz. Increase to 28 for longer pauses.
+
 from difflib import SequenceMatcher
 import re
 import unicodedata
@@ -10,7 +16,8 @@ from core.biometrics import Speaker, load_owner
 TOKEN = re.compile(r"[a-zA-Z0-9\u0b80-\u0bff]+")
 WAKE = {"toothless", "tooth less", "தூத்தில்லச்", "தூத்திலச்", "டூத்லெஸ்",
         "தூத்லெஸ்", "தூத்திலஸ்", "டூத்லஸ்", "தூர்த்திலச்", "துத்திலாச்",
-        "துத்தில்", "தூத்தில்து", "துத்தில்லச்", "டூத்லெஸ்ஸ்"}
+        "துத்தில்", "தூத்தில்து", "துத்தில்லச்", "டூத்லெஸ்ஸ்",    "tooth less",
+        "toothles","tootless","toothliss","tootheless",}
 APPS = {
     "calculator": ("calculator", "கால்க்கிலேட்டு", "கால்கிலைட்டார்", "கால்குலேட்டர்",
                    "கால்குலேட்டரை", "கால்குலேட்டார்", "கால்க்கிலேட்டார்",
@@ -109,11 +116,39 @@ class Ears:
     def __init__(self):
         from faster_whisper import WhisperModel
         from silero_vad import load_silero_vad
+        import torch
+        threads = min(4, max(1, (os.cpu_count() or 4)//2))
+        torch.set_num_threads(threads)
         self.owner = load_owner()
         self.speaker = Speaker()
         self.vad = load_silero_vad()
-        self.stt = WhisperModel(str(c.MODELS / c.WHISPER), device="cpu",
-                                compute_type="int8", local_files_only=True)
+        self.stt = WhisperModel(
+            str(c.MODELS / c.WHISPER),
+            device="cuda",
+            compute_type="float16",
+            local_files_only=True,
+            num_workers=2
+        )
+
+        print("Whisper GPU acceleration enabled!", flush=True)
+        self.pool = ThreadPoolExecutor(2, thread_name_prefix="whisper")
+        self.last_voice = time.perf_counter()
+        print("Warming up bilingual recognition...", flush=True)
+        self.decode_pair(np.zeros(c.RATE, dtype=np.float32))
+
+    def decode(self, audio, language):
+        segments, _ = self.stt.transcribe(
+            audio, language=language, task="transcribe", beam_size=5, best_of=5,
+            temperature=0.0, condition_on_previous_text=False,initial_prompt="Toothless, open Calculator. Toothless, open Notepad. Toothless, open YouTube."
+        )
+        parts = list(segments)
+        text = " ".join(part.text.strip() for part in parts).strip()
+        score = sum(p.avg_logprob for p in parts) / max(1, len(parts))
+        return score, text
+
+    def decode_pair(self, audio):
+        jobs = [self.pool.submit(self.decode, audio, lang) for lang in ("en", "ta")]
+        return [job.result() for job in jobs]
 
     def capture(self, stop, muted):
         import torch
@@ -141,10 +176,13 @@ class Ears:
                 else:
                     overflow = True
                 quiet = 0 if active else quiet + 1
-                if frames and quiet >= 50:
-                    if overflow or len(frames) < 40 + (c.RATE + 511) // 512:
+                if active:
+                    self.last_voice = time.perf_counter()
+                if frames and quiet >= END_FRAMES:
+                    trim = END_FRAMES - 10
+                    if overflow or len(frames) < trim + (c.RATE + 511) // 512:
                         return None
-                    return np.concatenate(frames[:-40])
+                    return np.concatenate(frames[:-trim])
         return None
 
     def recognize(self, audio, state):
@@ -159,18 +197,13 @@ class Ears:
             state("REJECTED")
             return None
 
-        candidates = []
-        for lang in ("en", "ta"):
-            segments, _ = self.stt.transcribe(
-                audio, language=lang, task="transcribe", beam_size=5,
-                temperature=0.0, condition_on_previous_text=False
-            )
-            parts = list(segments)
-            text = " ".join(part.text.strip() for part in parts).strip()
+        verified = time.perf_counter()
+        pair = self.decode_pair(audio)
+        candidates = [(score, text) for score, text in pair if text]
+        for lang, (_, text) in zip(("en", "ta"), pair):
             print(f"{lang}: {text}", flush=True)
-            if text:
-                score = sum(part.avg_logprob for part in parts) / len(parts)
-                candidates.append((score, text))
+        print(f"End of speech to verification: {verified-self.last_voice:.2f}s | "
+              f"Transcription: {time.perf_counter()-verified:.2f}s", flush=True)
 
         command = select_command(candidates, prefs["wake_word"])
         if command is not None:

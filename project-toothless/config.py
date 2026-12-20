@@ -3,6 +3,20 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import sys
+
+NVIDIA_PATH = Path(sys.prefix) / "Lib" / "site-packages" / "nvidia"
+
+CUDA_DIRS = [
+    NVIDIA_PATH / "cublas" / "bin",
+    NVIDIA_PATH / "cudnn" / "bin",
+    NVIDIA_PATH / "cuda_runtime" / "bin"
+]
+
+os.environ["PATH"] = os.pathsep.join(
+    [str(p) for p in CUDA_DIRS if p.exists()]
+    + [os.environ.get("PATH", "")]
+)
 
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / "data"
@@ -10,7 +24,7 @@ ASSETS = ROOT / "assets"
 MODELS = ROOT / "models"
 PRINT = DATA / "owner_voiceprint.npy"
 RATE = 16000
-MIC = None  # set to an integer device index if needed
+MIC = 1  # set to an integer device index if needed
 SPEAKER = "speechbrain/spkrec-ecapa-voxceleb"
 WHISPER = "small"
 OLLAMA = "qwen2.5:7b"

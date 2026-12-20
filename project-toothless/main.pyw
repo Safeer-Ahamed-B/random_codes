@@ -2,6 +2,7 @@
 import os
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 os.environ["HF_HUB_OFFLINE"] = "1"
 os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
@@ -44,7 +45,11 @@ def listen(state, notice):
                 clip = ears.capture(stop, muted)
                 if clip is None or muted.is_set() or stop.is_set():
                     continue
-                command = ears.recognize(clip, state)
+                state("CHECKING")
+                try:
+                    command = ears.recognize(clip, state)
+                finally:
+                    state("CHECKED")
                 if command is None or muted.is_set() or stop.is_set():
                     continue
                 try:
@@ -52,6 +57,8 @@ def listen(state, notice):
                               if command else "Say my name and command together.")
                     if stop.is_set():
                         break
+                    elapsed = time.perf_counter() - ears.last_voice
+                    print(f"Speech end to action result: {elapsed:.2f}s", flush=True)
                     notice(result)
                     playback.submit(voice.say, result).result()
                     stop.wait(.35)

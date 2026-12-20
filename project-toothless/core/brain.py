@@ -79,21 +79,18 @@ class Brain:
             if reply and "No matching files" not in reply:
                 state("FIRING")
             return reply
+        launch = re.fullmatch(r"(?:please )?(?:open|launch|start) (?:the )?([a-z]+)[.?!]*",
+                              command.strip().casefold())
+        if launch and launch[1] in tools.APPS:
+            reply = tools.dispatch("open_application", {"app_name": launch[1]})
+            state("FIRING")
+            return reply
         reply = direct_browser(command)
         if reply is not None:
             if reply.startswith("Opened "):
                 state("FIRING")
             return reply
         prompt = (
-            "You understand English, Tamil and Tanglish. "
-            "Understand conversational spoken Tamil. "
-            "Open pannu means open. "
-            "Search pannu means search. "
-            "Close pannu means close. "
-            "Thora means open. "
-            "Understand mixed Tamil and English commands. "
-            "Use available tools for requested actions. "
-            "Reply in the language used by the user. "
             "You are a local Windows assistant. Answer briefly. For explicit actions use "
             "exactly one tool. Never claim an action without a tool. For 'whenever I say' "
             "or 'teach' only call create_macro, never run its actions now. Example steps: "

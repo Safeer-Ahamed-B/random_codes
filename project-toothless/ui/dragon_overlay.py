@@ -29,6 +29,7 @@ class Dragon(QWidget):
             images = sorted((c.ASSETS / "sprites" / folder).glob("*.png"))
             self.frames[state] = [p for p in map(lambda x: QPixmap(str(x)), images)
                                   if not p.isNull()]
+        self.checking = False
         self.direction = -1
         self.location = .84
         self.walk_target = .45
@@ -63,6 +64,10 @@ class Dragon(QWidget):
         self.armed = False
 
     def set_state(self, state):
+        if state in ("CHECKING", "CHECKED"):
+            self.checking = state == "CHECKING"
+            self.update()
+            return
         if state == "LISTENING":
             self.take_off()
         elif state not in ("FIRING", "REJECTED"):
@@ -141,6 +146,16 @@ class Dragon(QWidget):
 
     def paintEvent(self, event):
         self.render_frame(self)
+        if self.checking:
+            p = QPainter(self)
+            try:
+                p.setRenderHint(QPainter.RenderHint.Antialiasing)
+                p.setPen(QPen(QColor("#123442"), 1))
+                for i in range(3):
+                    p.setBrush(QColor("#ffb253" if i == int(self.t*6)%3 else "#67deba"))
+                    p.drawEllipse(48+9*i, 4, 7, 7)
+            finally:
+                p.end()
 
     def render_frame(self, target):
         p = QPainter(target)
