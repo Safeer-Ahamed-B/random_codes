@@ -51,6 +51,7 @@ class Dragon(QWidget):
         self.last=time.monotonic()
         self.state="IDLE_HOVER"
         self.checking=self.in_air=False
+        self.dots_until = 0.0
         self.location=1.
         self.direction=-1
         self.departure=None
@@ -87,24 +88,43 @@ class Dragon(QWidget):
         self.elapsed=self.airtime=-WAKE
         self.u=0.
 
-    def set_state(self,state):
-        if state in ("CHECKING","CHECKED"):
-            self.checking=state=="CHECKING"
+    def set_state(self, state):
+        if state in ("CHECKING", "CHECKED"):
+            self.checking = state == "CHECKING"
             self.update()
             return
-        if state=="FIRING":
-            self.state="FIRING"
-            self.start=self.t
-            self.until=self.t+1.15
+
+        if state == "LISTENING":
+            self.dots_until = self.t + 3.0
+            self.update()
+            return
+
+        if state == "REJECTED":
+            self.dots_until = 0.0
+            self.checking = False
+            self.update()
+            return
+
+        if state == "FIRING":
+            self.state = "FIRING"
+            self.start = self.t
+            self.until = self.t + 1.15
+
             if self.departure is None:
-                self.next_trip=max(self.next_trip,self.until+1)
-            sound=c.ASSETS/"sounds/fire.wav"
+                self.next_trip = max(self.next_trip, self.until + 1)
+
+            sound = c.ASSETS / "sounds/fire.wav"
+
             if sound.exists():
                 try:
                     import winsound
-                    winsound.PlaySound(str(sound),winsound.SND_ASYNC|winsound.SND_FILENAME)
-                except (ImportError,RuntimeError):
+                    winsound.PlaySound(
+                        str(sound),
+                        winsound.SND_ASYNC | winsound.SND_FILENAME
+                    )
+                except (ImportError, RuntimeError):
                     pass
+
         self.update()
 
 
@@ -243,10 +263,24 @@ class Dragon(QWidget):
                 p.scale(max(.18,math.hypot(*facing[:2])),1)
                 self.flame(p,0,0)
                 p.restore()
-            if self.checking and not hit:
+            if not hit and (
+                self.checking or self.t < self.dots_until
+            ):
+                recognized = self.t < self.dots_until
+
                 for i in range(3):
-                    p.setBrush(QColor("#fff5cd" if i==int(self.t*7)%3 else "#e7832f"))
-                    p.drawEllipse(QPointF(-10+i*10,-93),2.4,2.4)
+                    active = i == int(self.t * 7) % 3
+
+                    if recognized:
+                        color = "#b9ffca" if active else "#00e676"
+                    else:
+                        color = "#fff5cd" if active else "#ff8c00"
+
+                    p.setBrush(QColor(color))
+                    p.drawEllipse(
+                        QPointF(-10 + i * 10, -93),
+                        3.2, 3.2
+                    )
         finally:
             p.end()
 

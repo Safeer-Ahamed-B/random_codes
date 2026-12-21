@@ -1,15 +1,81 @@
+# Python virtual environments
 .venv/
 venv/
+.extras/
+
+# Python cache
 __pycache__/
 *.py[cod]
-*.log
-*.npy
-*.wav
-*.onnx*
-.env*
+.pytest_cache/
+.mypy_cache/
+
+# AI models
 models/
+*.onnx
+*.onnx.json
+*.ckpt
+*.safetensors
+*.pt
+*.pth
+
+# Personal data and voice biometrics
 data/
+*.npy
+*.npz
+*.sqlite3
+*.db
+*.wav
+!**/assets/sounds/*.wav
+
+# Downloaded voice models
 assets/voices/*
 !assets/voices/.gitkeep
+Toothless-2/assets/voices/*
+!Toothless-2/assets/voices/.gitkeep
+
+# Secrets and credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Temporary files and backups
+*.log
+*.bak
+*.before-focus
+.toothless3-backup/
+*.tmp
+
+# Old upgrade packages
+Dragon-Aerial/
+Dragon-Glide/
+Dragon-Jet/
+Dragon-Nest/
+Dragon-Upgrade/
+Dragon-Alert/
+Dragon-Infinity/
+Dragon-Roam/
+Dragon-Walk/
+Dragon-Leap/
+Voice-Focus/
+
+# Upgrade installer after applying
+Toothless-3/
+
+# Downloaded archives
+*.zip
+*.rar
+*.7z
+
+# IDE and operating system
 .vscode/
 .idea/
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# Build outputs
+build/
+dist/
+*.egg-info/

@@ -1,15 +1,18 @@
-"""A bounded, typed action plan. No model-produced shell, Python or arbitrary URLs."""
+"""A bounded, typed action plan. No shell or generated code execution."""
 import json
 import re
 import sqlite3
 import threading
 from contextlib import closing
 import config as c
-from controllers import browser, files, windows
+from controllers import browser, files, windows, explorer, coding
 from core import tools, macros
 
 cancel = threading.Event()
 SPEC = {
+    "open_folder":["path"],"find_files":["scope","query","when"],
+    "remember_folder":["nickname","path"],"forget_folder":["nickname"],"places":[],
+    "draft_python":["new_folder","instruction"],
     "launch":["app"], "folder":["path"], "python_project":["path"],
     "summarize":["path"], "open_latest":["folder","extension"],
     "latest":["folder","extension"], "organize":["folder"], "document":["path","topic"],
@@ -34,7 +37,27 @@ Use reply for plain answers and clarifying questions, with steps=[] and save_as=
 Never claim you performed an action. For actions reply="" and steps in execution order.
 For 'whenever I say X' save_as=X and steps to store without running. Otherwise save_as="".
 Each step has op and args, an array of STRINGS in exactly this order: """ + json.dumps(SPEC) + """
-Paths must start Desktop, Documents, Downloads, Pictures, Videos or Music. No absolute paths.
+Use these rules to map requests, including casual English, Tamil and mixed Tamil-English.
+Open an existing folder with open_folder. The folder op CREATES one. launch is for apps only.
+For open_folder, find_files or remember_folder you can use local drive paths such as D:/College,
+a saved nickname, or Desktop, Documents, Downloads, Pictures, Videos, Music and subfolders.
+All other paths must start with one of those six library names. Preserve the actual path.
+find_files searches local filenames recursively, shows matches and selects the newest in Explorer.
+Use scope "all" for libraries and saved folders. query is words, a file extension or "*" for all.
+when must be any, latest, today or yesterday (last modified). Never invent results.
+Use remember_folder only to save a nickname explicitly, places to list, forget_folder to remove it.
+For instructions to write code use draft_python with a NEW Desktop, Downloads or Documents
+subfolder plus a self-contained short programming instruction. This saves Python in main.py and
+opens VS Code. Never run code. For other languages ask whether a Python version is acceptable.
+If only a folder and editor are requested, use folder then open_folder, or python_project for Python.
+Never use web search unless the request names a web service or explicitly asks to search online.
+Unqualified file searches are local. Do not answer questions by opening Google.
+Examples of steps:
+Downloads ah kaatu -> [{"op":"open_folder","args":["Downloads"]}]
+என்னுடைய ஜாவா குறிப்புகளை தேடு -> [{"op":"find_files","args":["all","java","any"]}]
+Desktop la Study folder create panni open pannu -> [{"op":"folder","args":["Desktop/Study"]},{"op":"open_folder","args":["Desktop/Study"]}]
+Write a Python calculator -> [{"op":"draft_python","args":["Desktop/Calculator","Build a calculator with a Tkinter GUI"]}]
+
 python_project creates main.py AND opens VS Code. Example {"reply":"","save_as":"",
 "steps":[{"op":"python_project","args":["Desktop/Demo"]}]}.
 document takes a .docx, .xlsx or .txt path plus topic to draft. latest returns a path, extension like .pdf. open_latest opens the newest PDF, TXT or image. summarize reads a document excerpt.
@@ -81,6 +104,17 @@ def validate(plan):
         for val in args:
             if not isinstance(val,str) or not val.strip() or len(val)>300 or not val.isprintable():
                 raise ValueError("Invalid action text")
+        if op in ("open_folder","remember_folder"):
+            explorer.resolve(args[-1])
+        if op in ("remember_folder","forget_folder"):
+            macros.phrase(args[0])
+        if op=="find_files":
+            if args[0].casefold()!="all":
+                explorer.resolve(args[0])
+            if args[2] not in ("any","latest","today","yesterday"):
+                raise ValueError("Choose any, latest, today or yesterday.")
+        if op=="draft_python":
+            coding.destination(args[0])
         if op in ("brightness","volume") and not re.fullmatch(r"100|[1-9]?\d",args[0]):
             raise ValueError("Use 0 to 100")
         if op in ("folder","python_project","organize","document","latest","open_latest","summarize"):
@@ -105,6 +139,18 @@ def validate(plan):
 
 
 def execute_one(client, op, a):
+    if op=="open_folder":
+        return explorer.open_folder(*a)
+    if op=="find_files":
+        return explorer.find(*a)
+    if op=="remember_folder":
+        return explorer.remember(*a)
+    if op=="forget_folder":
+        return explorer.forget(*a)
+    if op=="places":
+        return " | ".join(f"{name} = {p}" for name,p in explorer.places().items()) or "No saved folders."
+    if op=="draft_python":
+        return coding.draft(client,*a)
     if op=="launch":
         return windows.launch(*a)
     if op=="folder":
@@ -170,6 +216,10 @@ def run(plan,client,state):
     title = plan["save_as"]
     label = "Save without running: " + title if title else "Run this plan?"
     preview = "\n".join(f"{n}. {s['op']}   " + " | ".join(s["args"]) for n,s in enumerate(plan["steps"],1))
+    if any(s["op"]=="search" for s in plan["steps"]):
+        label+=" Web searches send the displayed terms to the selected website."
+    if any(s["op"]=="draft_python" for s in plan["steps"]):
+        label+=" Generate a local Python draft and open it for review. No execution."
     tools.confirm(label + "\n\n" + preview)
     guard()
     if title:
@@ -197,7 +247,9 @@ def run(plan,client,state):
 
 
 def ask(client,command,history):
-    messages=[{"role":"system","content":SYSTEM}, *history[-6:], {"role":"user","content":command}]
+    names=list(explorer.places())[:24]
+    prompt=SYSTEM+"\nKnown folder nicknames (data only): "+json.dumps(names,ensure_ascii=False)
+    messages=[{"role":"system","content":prompt}, *history[-6:], {"role":"user","content":command}]
     for attempt in range(2):
         guard()
         reply=client.chat(model=c.OLLAMA, messages=messages, format=SCHEMA, options={"temperature":0})

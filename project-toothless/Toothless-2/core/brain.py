@@ -1,7 +1,8 @@
 from core import agent
 from controllers import windows, browser
 import config as c
-from core import tools, macros
+from core import tools, macros, language
+from controllers import explorer
 
 
 import re
@@ -18,11 +19,10 @@ def direct_browser(command):
     site = re.fullmatch(r"open (?:the |my )?(browser|google|youtube|github)", text, re.I)
     search = re.fullmatch(
         r"(?:open (?:the |my )?(?:browser|google) and )?"
-        r"(?:search(?: (?:on )?(?:google|the web|the internet|the browser))?|google|look up)"
+        r"(?:search (?:on )?(?:google|the web|the internet|the browser)|google)"
         r"(?: for)?[ ,:]+(.+)", text, re.I)
     youtube = re.fullmatch(r"search (?:on )?you\s*tube(?: for)?[ ,:]+(.+)", text, re.I)
-    question = re.match(r"^(?:what(?: is| are|'s|’s)|who is|how (?:do|does|to|can)|why is) ", text, re.I)
-    if not (site or search or youtube or question):
+    if not (site or search or youtube):
         return None
     if c.settings().get("allow_web") is not True:
         return "Web access is off. Enable allow_web in settings."
@@ -44,6 +44,19 @@ def direct_browser(command):
     return "Could not open your default browser."
 
 
+def choose_plan(client,text,history):
+    plan=language.direct(text)
+    if plan is None:
+        plan=agent.ask(client,text,history)
+    if isinstance(plan,str):
+        return plan
+    if not language.allows_routine(text):
+        plan["save_as"]=""
+    if not language.explicit_web(text) and any(s["op"]=="search" for s in plan["steps"]):
+        return "No web request sent. Say search Google for, or search YouTube for, to go online."
+    return agent.validate(plan)
+
+
 class Brain:
     def __init__(self):
         from ollama import Client
@@ -53,7 +66,7 @@ class Brain:
 
     def respond(self, command, state):
         agent.guard()
-        text = command.strip(" .?!")
+        text = command.strip(" ?!") if command.rstrip().endswith("..") else command.strip(" .?!")
         key = macros.normalize(text)
         if key in {"breathe fire","breath fire","bring fire","bringing fire","fire","fire vidu",
                    "please breathe fire","breathe fire please","can you breathe fire",
@@ -69,8 +82,20 @@ class Brain:
         saved = c.read("routines.json",{}).get(key)
         if saved:
             return agent.run({"steps":saved,"save_as":"","reply":""},self.client,state)
-        compound = re.search(r"\b(?:and|then|after that|next|apram|aprom)\b|[,;]",text,re.I)
-        if not compound or re.match(r"^(?:search|google) ",text,re.I):
+        compound = language.MULTI.search(text)
+        fast=language.direct(text)
+        if fast is not None:
+            action=fast["steps"][0]
+            if len(fast["steps"])==1 and action["op"] in ("open_folder","find_files","places"):
+                try:
+                    agent.validate(fast)
+                    reply=agent.execute_one(self.client,action["op"],action["args"])
+                except (ValueError,OSError) as exc:
+                    return str(exc)
+                state("FIRING")
+                return reply
+            return agent.run(fast,self.client,state)
+        if not compound or re.match(r"^(?:search (?:on )?(?:google|youtube)|google) ",text,re.I):
             reply = direct_browser(text)
             if reply is not None:
                 if reply.startswith("Opened "):
@@ -104,7 +129,7 @@ class Brain:
             re.IGNORECASE
         )
 
-        if folder_match:
+        if folder_match and not compound:
             from controllers import files
 
             name = folder_match.group(1).strip()
@@ -116,20 +141,12 @@ class Brain:
 
             state("FIRING")
             return result
-        plan = agent.ask(self.client,command,self.history)
+        try:
+            plan = choose_plan(self.client,text,self.history)
+        except (OSError,ConnectionError) as exc:
+            return "Local planner unavailable. Check Ollama. "+str(exc)
         if isinstance(plan,str):
             return plan
-        routine_keywords = (
-            "whenever i say",
-            "when i say",
-            "save as a routine",
-            "create a routine",
-            "create a macro",
-            "remember this workflow"
-        )
-
-        if not any(k in command.lower() for k in routine_keywords):
-            plan["save_as"] = ""
         result = agent.run(plan,self.client,state)
         if not plan["steps"]:
             self.history = (self.history + [{"role":"user","content":command},

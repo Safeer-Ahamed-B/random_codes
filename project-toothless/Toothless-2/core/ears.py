@@ -119,7 +119,8 @@ class Ears:
         import torch
         threads = min(4, max(1, (os.cpu_count() or 4)//2))
         torch.set_num_threads(threads)
-        self.owner = load_owner()
+        from core.voice_focus import Gate  # Voice Focus v1
+        self.focus = Gate()
         self.speaker = Speaker()
         self.vad = load_silero_vad()
         self.pool = ThreadPoolExecutor(2, thread_name_prefix="whisper")
@@ -195,16 +196,21 @@ class Ears:
 
     def recognize(self, audio, state):
         prefs = c.settings()
-        try:
-            similarity = self.speaker.score(audio, self.owner)
-        except ValueError:
-            state("REJECTED")
-            return None
-        print(f"Voice similarity: {similarity:.3f}", flush=True)
-        if not similarity >= prefs["voice_threshold"]:
-            state("REJECTED")
-            return None
-
+        if hasattr(self, "focus"):
+            if not self.focus.check(self.speaker, audio):
+                state("REJECTED")
+                return None
+        else:
+            try:
+                similarity = self.speaker.score(audio, self.owner)
+            except ValueError:
+                state("REJECTED")
+                return None
+            print(f"Voice similarity: {similarity:.3f}", flush=True)
+            if not similarity >= prefs["voice_threshold"]:
+                state("REJECTED")
+                return None
+    
         verified = time.perf_counter()
         self.wake = prefs["wake_word"]
         pair = self.decode_pair(audio)
